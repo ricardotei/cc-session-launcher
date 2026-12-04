@@ -33,6 +33,8 @@ import {
 
 /** The menu lists at most this many sessions; the rest is one click away in the full list. */
 const MAX_SESSIONS = 25;
+/** Per repo, so one repo with many sessions doesn't push the others out of the menu. */
+const MAX_SESSIONS_PER_REPO = 4;
 const MAX_TITLE_LENGTH = 48;
 /** Room left for the session title in the ⌥ row, after "Resume in Terminal: ". */
 const MAX_ALTERNATE_TITLE_LENGTH = 28;
@@ -58,17 +60,46 @@ function windowLabel(days: number): string {
   return days === 1 ? "Last Day" : `Last ${days} Days`;
 }
 
-/** The first `limit` sessions in list order (repos by recency, sessions newest first), and how many were left out. */
-function limitSessions(groups: RepoGroup[], limit: number): { groups: RepoGroup[]; hidden: number } {
-  const shown: RepoGroup[] = [];
+/** Running, needs-input and review sessions: the ones a per-repo cap must not hide. */
+function isFlagged(session: SessionInfo): boolean {
+  return session.isRunning === true || statusTag(session).color !== undefined;
+}
+
+/**
+ * At most `perRepo` sessions of one repo, flagged ones first, then the newest; kept in list order (newest first).
+ * `more` is how many of the repo's sessions were left out.
+ */
+function capRepo(group: RepoGroup, perRepo: number): { group: RepoGroup; more: number } {
+  if (group.sessions.length <= perRepo) return { group, more: 0 };
+  const picked = new Set(group.sessions.filter(isFlagged).slice(0, perRepo));
+  for (const session of group.sessions) {
+    if (picked.size >= perRepo) break;
+    picked.add(session);
+  }
+  const sessions = group.sessions.filter((s) => picked.has(s));
+  return { group: { ...group, sessions }, more: group.sessions.length - sessions.length };
+}
+
+interface ShownGroup {
+  group: RepoGroup;
+  /** Sessions of this repo left out by the per-repo cap. */
+  more: number;
+}
+
+/**
+ * Repos in list order (by recency), each capped at `perRepo` sessions so one busy repo can't push the others out, and
+ * at most `limit` sessions overall. `hidden` counts every session left out, by either cap.
+ */
+function limitSessions(groups: RepoGroup[], perRepo: number, limit: number): { groups: ShownGroup[]; hidden: number } {
+  const shown: ShownGroup[] = [];
   let remaining = limit;
   let total = 0;
   for (const group of groups) {
     total += group.sessions.length;
     if (remaining === 0) continue;
-    const sessions = group.sessions.slice(0, remaining);
-    remaining -= sessions.length;
-    shown.push(sessions.length === group.sessions.length ? group : { ...group, sessions });
+    const capped = capRepo(group, Math.min(perRepo, remaining));
+    remaining -= capped.group.sessions.length;
+    shown.push(capped);
   }
   return { groups: shown, hidden: total - (limit - remaining) };
 }
@@ -190,7 +221,7 @@ export default function Command() {
   const groups = useMemo(() => (data ? (hasLiveData ? data : withoutRunning(data)) : []), [data, hasLiveData]);
   const runningCount = useMemo(() => countRunning(groups), [groups]);
   const needsInputCount = useMemo(() => countNeedsInput(groups), [groups]);
-  const visible = useMemo(() => limitSessions(groups, MAX_SESSIONS), [groups]);
+  const visible = useMemo(() => limitSessions(groups, MAX_SESSIONS_PER_REPO, MAX_SESSIONS), [groups]);
 
   return (
     <MenuBarExtra
@@ -209,7 +240,7 @@ export default function Command() {
           <MenuBarExtra.Item title={isLoading ? "Loading sessions…" : noSessionsTitle(days)} />
         </MenuBarExtra.Section>
       ) : null}
-      {visible.groups.map((group) => (
+      {visible.groups.map(({ group, more }) => (
         <MenuBarExtra.Section key={group.repoRoot} title={group.repoName}>
           {group.sessions.map((session) => (
             <SessionMenuItem
@@ -219,6 +250,14 @@ export default function Command() {
               onToggleMark={(target) => toggleMark(target, revalidate)}
             />
           ))}
+          {more > 0 ? (
+            <MenuBarExtra.Item
+              title={`${more} more in ${group.repoName}…`}
+              icon={{ source: Icon.Ellipsis, tintColor: Color.SecondaryText }}
+              tooltip="Open the full list"
+              onAction={openFullList}
+            />
+          ) : null}
         </MenuBarExtra.Section>
       ))}
       {visible.hidden > 0 ? (
